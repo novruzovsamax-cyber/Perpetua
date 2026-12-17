@@ -622,12 +622,14 @@ class Server:
                 try:
                     # Always query the OS here (not the cache), since this
                     # loop is the cache's source of truth for change detection.
-                    monitors = Screen.get_monitors()
+                    monitors = await asyncio.to_thread(Screen.get_monitors)
                 except Exception as e:
                     self._logger.debug(
                         f"Monitor enumeration failed in watch loop ({e})"
                     )
                     continue
+                if not self._running:
+                    return
                 signature = self._monitors_signature(monitors)
                 if signature == self._known_monitors_signature:
                     continue
@@ -645,7 +647,7 @@ class Server:
                 # (and any server_bbox re-push) sees fresh monitor bounds.
                 await self.event_bus.dispatch(
                     event_type=BusEventType.LOCAL_MONITORS_UPDATED,
-                    data=None,
+                    data=tuple(monitors),
                 )
                 monitors = self._with_monitor_workspace(
                     monitors, self.config.monitor_workspace

@@ -908,11 +908,13 @@ class Client:
                 if not self._connected:
                     continue
                 try:
-                    monitors = Screen.get_monitors()
+                    monitors = await asyncio.to_thread(Screen.get_monitors)
                 except Exception as e:
                     self._logger.debug(
                         f"Client monitor enumeration failed in watch loop ({e})"
                     )
+                    continue
+                if not self._running or not self._connected:
                     continue
                 signature = self._monitors_signature(monitors)
                 if signature == self._known_monitors_signature:
@@ -942,7 +944,12 @@ class Client:
                 if self.main_client is not None:
                     self.main_client.monitors = list(monitors)
                     try:
-                        self.main_client.screen_resolution = Screen.get_size_str()
+                        primary = next(
+                            (m for m in monitors if m.is_primary), monitors[0]
+                        )
+                        self.main_client.screen_resolution = (
+                            f"{primary.width}x{primary.height}"
+                        )
                     except Exception:
                         pass
 
@@ -951,7 +958,7 @@ class Client:
                 # active monitor just vanished).
                 await self.event_bus.dispatch(
                     event_type=BusEventType.LOCAL_MONITORS_UPDATED,
-                    data=None,
+                    data=tuple(monitors),
                 )
 
                 await self._push_monitor_update(monitors)
@@ -1272,7 +1279,7 @@ class Client:
             # send. The handshake already carried the boot list.
             try:
                 self._known_monitors_signature = self._monitors_signature(
-                    Screen.get_monitors()
+                    await asyncio.to_thread(Screen.get_monitors)
                 )
             except Exception as e:
                 self._logger.debug(

@@ -43,7 +43,7 @@ from network.stream import StreamType
 from network.stream.handler import StreamHandler
 
 from utils.logging import Logger, RateLimit, get_logger
-from utils.screen import Screen
+from utils.screen import MonitorLayout, Screen
 from input.utils import EdgeDetector, ButtonMapping
 from model.geometry import Edge
 
@@ -244,13 +244,17 @@ class ServerMouseListener(object):
         )
 
     @staticmethod
-    def _load_local_geometry():
+    def _load_local_geometry(monitors=None):
         """Read the server's current OS monitor geometry from ``Screen``.
 
         Returns ``(screen_size, monitor_layout, screen_bbox)``. Shared by
         ``__init__`` and the hotplug refresh handler so both build the
         cached geometry the same way.
         """
+        if monitors:
+            primary = next((m for m in monitors if m.is_primary), monitors[0])
+            layout = MonitorLayout(monitors=tuple(monitors))
+            return (primary.width, primary.height), layout, layout.virtual_bbox
         screen_size = Screen.get_size()
         monitor_layout = Screen.get_monitor_layout()
         screen_bbox = (
@@ -270,7 +274,7 @@ class ServerMouseListener(object):
         started before the swap keeps operating on the old immutable
         object. The write lock only serialises against other writers.
         """
-        screen_size, monitor_layout, screen_bbox = self._load_local_geometry()
+        screen_size, monitor_layout, screen_bbox = self._load_local_geometry(data)
         with self._bindings_write_lock:
             self._screen_size = screen_size
             self._monitor_layout = monitor_layout
@@ -1276,8 +1280,13 @@ class ServerMouseController(object):
         ``position_cursor`` (return-to-server placement), so a plain
         assignment is safe (single writer, GIL-atomic ref swap).
         """
-        self._screen_size = Screen.get_size()
-        self._screen_bbox = Screen.get_virtual_bbox()
+        if data:
+            self._screen_size, _, self._screen_bbox = (
+                ServerMouseListener._load_local_geometry(data)
+            )
+        else:
+            self._screen_size = Screen.get_size()
+            self._screen_bbox = Screen.get_virtual_bbox()
         self._logger.info(
             "server controller geometry refreshed", bbox=self._screen_bbox
         )
@@ -1517,12 +1526,8 @@ class ClientMouseController(object):
         active on just vanished, its return-to-server binding is gone too,
         so force control back to the server (after the swaps).
         """
-        screen_size = Screen.get_size()
-        monitor_layout = Screen.get_monitor_layout()
-        screen_bbox = (
-            monitor_layout.virtual_bbox
-            if monitor_layout.monitors
-            else Screen.get_virtual_bbox()
+        screen_size, monitor_layout, screen_bbox = (
+            ServerMouseListener._load_local_geometry(data)
         )
         known_ids = {m.monitor_id for m in monitor_layout.monitors}
         stranded = (

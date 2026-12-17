@@ -16,6 +16,7 @@
 #
 
 import os
+from concurrent.futures import ThreadPoolExecutor
 
 from . import _base
 from ._monitor import MonitorInfo
@@ -26,8 +27,13 @@ _IS_WAYLAND = (
 
 
 class Screen(_base.Screen):
-    _size_cache: tuple[int, int] | None = None
-    _wl_display = None  # Shared singleton kept alive for the process
+    # python-wayland dispatches callbacks on the thread that registered them.
+    # Use one worker for the lifetime of the monitor registry.
+    _wl_executor = ThreadPoolExecutor(
+        max_workers=1, thread_name_prefix="wayland-monitors"
+    )
+    _wl_display = None
+    _wl_registry = None
 
     @classmethod
     def get_size(cls) -> tuple[int, int]:
@@ -144,7 +150,50 @@ class Screen(_base.Screen):
 
     @classmethod
     def _monitors_wl_output(cls) -> "list[MonitorInfo] | None":
-        """Enumerate wl_output globals, reading geometry (origin + mode)."""
+        return cls._wl_executor.submit(cls._read_wl_outputs).result()
+
+    @classmethod
+    def _read_wl_outputs(cls) -> "list[MonitorInfo] | None":
+        if cls._wl_registry is None:
+            cls._open_wl_registry()
+        display, registry = cls._wl_display, cls._wl_registry
+        display.dispatch_pending()
+        if not registry.outputs or any(
+            output.size is None for _, _, output in registry.outputs.values()
+        ):
+            # Bound initialization time even when the compositor reports no
+            # outputs, or an older wl_output never sends its done event.
+            for _ in range(4):
+                display.dispatch_timeout(0.025)
+                if registry.outputs and all(
+                    output.size for _, _, output in registry.outputs.values()
+                ):
+                    break
+
+        monitors = []
+        for idx, _, output in registry.outputs.values():
+            if output.size is None:
+                continue
+            w, h = output.size
+            if output.transform & 1:
+                w, h = h, w
+            w, h = max(1, w // output.scale), max(1, h // output.scale)
+            monitors.append(
+                MonitorInfo(
+                    monitor_id=idx,
+                    min_x=output.x,
+                    min_y=output.y,
+                    max_x=output.x + w,
+                    max_y=output.y + h,
+                    is_primary=not monitors,
+                    scaling_factor=float(output.scale),
+                    physical_size_mm=output.physical_size,
+                )
+            )
+        return monitors or None
+
+    @classmethod
+    def _open_wl_registry(cls) -> None:
         try:
             import wayland as _wayland
             from wayland.client import wayland_class as _wayland_class
@@ -153,11 +202,20 @@ class Screen(_base.Screen):
             class _WlRegistry(_wayland.wl_registry):
                 def __init__(self):
                     super().__init__()
-                    self.outputs = []
+                    self.outputs = {}
+                    self.next_id = 0
 
                 def on_global(self, name, interface, version):
                     if interface == "wl_output":
-                        self.outputs.append(self.bind(name, interface, version))  # ty:ignore[missing-argument]
+                        version = min(version, 4)
+                        output = self.bind(name, interface, version)  # ty:ignore[missing-argument]
+                        self.outputs[name] = self.next_id, version, output
+                        self.next_id += 1
+
+                def on_global_remove(self, name):
+                    entry = self.outputs.pop(name, None)
+                    if entry is not None and entry[1] >= 3:
+                        entry[2].release()
 
             @_wayland_class("wl_output")
             class _WlOutput(_wayland.wl_output):
@@ -169,7 +227,6 @@ class Screen(_base.Screen):
                     self.physical_size: tuple[int, int] | None = None
                     self.transform = 0
                     self.scale = 1
-                    self.done = False
 
                 def on_geometry(
                     self,
@@ -197,43 +254,12 @@ class Screen(_base.Screen):
                     if flags & 1:  # current mode
                         self.size = (width, height)
 
-                def on_done(self):
-                    self.done = True
-
             if cls._wl_display is None:
                 cls._wl_display = _wayland.wl_display()
-            display = cls._wl_display
-            registry = display.get_registry()
-
-            for _ in range(50):
-                display.dispatch_timeout(0.1)
-                if registry.outputs and all(o.done for o in registry.outputs):  # ty:ignore[unresolved-attribute]
-                    break
-
-            monitors: list[MonitorInfo] = []
-            for idx, o in enumerate(registry.outputs):  # ty:ignore[unresolved-attribute]
-                if o.size is None:
-                    continue
-                w, h = o.size
-                if o.transform & 1:
-                    w, h = h, w
-                w, h = max(1, w // o.scale), max(1, h // o.scale)
-                monitors.append(
-                    MonitorInfo(
-                        monitor_id=idx,
-                        min_x=int(o.x),
-                        min_y=int(o.y),
-                        max_x=int(o.x + w),
-                        max_y=int(o.y + h),
-                        is_primary=(idx == 0),
-                        scaling_factor=float(o.scale),
-                        physical_size_mm=o.physical_size,
-                    )
-                )
-            return monitors or None
+            cls._wl_registry = cls._wl_display.get_registry()
         except Exception:
-            return None
-        return None
+            cls._wl_registry = None
+            raise
 
     @classmethod
     def _get_size_x11(cls) -> tuple[int, int]:
@@ -252,56 +278,13 @@ class Screen(_base.Screen):
 
     @classmethod
     def _get_size_wayland(cls) -> tuple[int, int]:
-        # Primary: python-wayland - native Wayland protocol via wl_output
-        if cls._size_cache:
-            return cls._size_cache
-
-        import wayland as _wayland
-        from wayland.client import wayland_class as _wayland_class
-
-        @_wayland_class("wl_registry")
-        class _WlRegistry(_wayland.wl_registry):
-            def __init__(self):
-                super().__init__()
-                self.outputs = []
-
-            def on_global(self, name, interface, version):
-                if interface == "wl_output":
-                    self.outputs.append(self.bind(name, interface, version))  # ty:ignore[missing-argument]
-
-        @_wayland_class("wl_output")
-        class _WlOutput(_wayland.wl_output):
-            def __init__(self):
-                super().__init__()
-                self.size: tuple[int, int] | None = None
-                self.done = False
-
-            def on_mode(self, flags, width, height, refresh):
-                if flags & 1:  # current mode
-                    self.size = (width, height)
-
-            def on_done(self):
-                self.done = True
-
         try:
-            if cls._wl_display is None:
-                cls._wl_display = _wayland.wl_display()
-            display = cls._wl_display
-            registry = display.get_registry()
-
-            for _ in range(50):
-                display.dispatch_timeout(0.1)
-                if registry.outputs and all(o.done for o in registry.outputs):  # ty:ignore[unresolved-attribute]
-                    break
-
-            for output in registry.outputs:  # ty:ignore[unresolved-attribute]
-                if output.size:
-                    cls._size_cache = output.size
-                    return output.size
+            monitors = cls._monitors_wayland()
+            if monitors:
+                primary = next((m for m in monitors if m.is_primary), monitors[0])
+                return primary.width, primary.height
         except Exception:
             pass
-
-        print("Unable to get screen size on Wayland.")
         return 0, 0
 
     @classmethod
