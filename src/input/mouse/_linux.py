@@ -491,6 +491,22 @@ class ClientMouseController(_base.ClientMouseController):
         # the server tracks it and sends ABSOLUTE positions instead.
         self.CURSOR_FEEDBACK = cursor_feedback_available()
         super().__init__(*args, **kwargs)
+        self._visibility = None
+        if not is_wayland():
+            from input.cursor._x11_visibility import X11CursorVisibility
+
+            self._visibility = X11CursorVisibility(self._logger)
+
+    async def _on_client_active(self, data):
+        if self._visibility is not None:
+            await self._visibility.show()
+        await super()._on_client_active(data)
+
+    async def _on_client_inactive(self, data):
+        was_active = self._is_active
+        await super()._on_client_inactive(data)
+        if was_active and self._running and self._visibility is not None:
+            await self._visibility.hide()
 
     async def start(self):
         result = await super().start()
@@ -507,10 +523,17 @@ class ClientMouseController(_base.ClientMouseController):
         return result
 
     async def stop(self):
+        try:
+            return await super().stop()
+        finally:
+            if self._visibility is not None:
+                await self._visibility.show()
+            self._remove_consent_listeners()
+
+    def _remove_consent_listeners(self):
         if self._rd_link is not None:
             self._rd_link.remove_failure_listener(self._on_input_permission_denied)
             self._rd_link.remove_consent_listener(self._on_input_consent)
-        return await super().stop()
 
     def _on_input_permission_denied(self, reason: str) -> None:
         """Called from the link's connect thread."""

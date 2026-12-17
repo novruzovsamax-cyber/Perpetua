@@ -7,6 +7,7 @@
 - [The client sees the server but can't connect](#the-client-sees-the-server-but-cant-connect)
 - [OTP card never appears on the server](#otp-card-never-appears-on-the-server)
 - [Cursor doesn't cross to the other screen](#cursor-doesnt-cross-to-the-other-screen)
+- [The cursor stays visible on an inactive computer](#the-cursor-stays-visible-on-an-inactive-computer)
 - [Cursor warps to the wrong client monitor (or to no client at all)](#cursor-warps-to-the-wrong-client-monitor-or-to-no-client-at-all)
 - [macOS client: mouse behaves oddly in a game](#macos-client-mouse-behaves-oddly-in-a-game)
 - ["Port already in use" on server start](#port-already-in-use-on-server-start)
@@ -43,6 +44,20 @@ You can also generate the OTP manually from the `Security` section on the `Serve
 ## Cursor doesn't cross to the other screen
 
 Open `Server > Layout` and check that the client has a `placement` adjacent to a server monitor, that's what defines where the cursor crosses over. A client with **no placement** (e.g. `screen_position` `center`) is intentionally not in the mouse/keyboard layout (it still stays in clipboard sync). If the client is offline, the cursor stays on the server side.
+
+## The cursor stays visible on an inactive computer
+
+On GNOME and KDE Wayland, the compositor controls the desktop cursor. The
+RemoteDesktop portal allows Perpetua to inject input. Wayland applications
+can change cursor visibility only while one of their own surfaces has
+pointer focus, so an idle client may keep its last pointer visible.
+
+An idle X11 client hides the pointer using XFixes and reveals it when the
+local mouse moves, clicks or scrolls, or when the session ends. This needs
+the XFixes and RECORD extensions. On a Windows server the capture window
+hides the cursor while remote control is active. On a Windows client the
+foreground application can choose to redraw its own pointer at any time,
+including on local mouse input.
 
 ## Cursor warps to the wrong client monitor (or to no client at all)
 

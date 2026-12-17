@@ -21,7 +21,6 @@ Provides mouse input support for Windows systems.
 #
 
 import asyncio
-import atexit
 import ctypes
 import sys
 import threading
@@ -38,74 +37,18 @@ from event import (
 from . import _base
 
 
-# ShowCursor is per-thread and only honoured when the calling thread owns the
-# foreground window, so it can't hide the cursor system-wide from a background
-# service. SetSystemCursor swaps every system cursor for a blank bitmap and
-# takes effect immediately for every app; SPI_SETCURSORS reloads the user's
-# configured cursors from the registry to restore them.
-_OCR_IDS: tuple[int, ...] = (
-    32512,  # OCR_NORMAL
-    32513,  # OCR_IBEAM
-    32514,  # OCR_WAIT
-    32515,  # OCR_CROSS
-    32516,  # OCR_UP
-    32642,  # OCR_SIZENWSE
-    32643,  # OCR_SIZENESW
-    32644,  # OCR_SIZEWE
-    32645,  # OCR_SIZENS
-    32646,  # OCR_SIZEALL
-    32648,  # OCR_NO
-    32649,  # OCR_HAND
-    32650,  # OCR_APPSTARTING
-)
-_SPI_SETCURSORS = 0x0057
-
-
-def _restore_system_cursors() -> None:
-    """Reload the user's configured system cursors from the registry."""
-    if sys.platform != "win32":
-        return
-    try:
-        ctypes.windll.user32.SystemParametersInfoW(_SPI_SETCURSORS, 0, None, 0)
-    except Exception:
-        pass
-
-
-if sys.platform == "win32":
-    # If we crash before disable_capture runs the user is stuck with a blank
-    # cursor until reboot.
-    atexit.register(_restore_system_cursors)
-
-
-def _hide_system_cursors() -> None:
-    """Replace every system cursor with a fully transparent 32x32 bitmap."""
-    if sys.platform != "win32":
-        return
-    user32 = ctypes.windll.user32
-    width, height = 32, 32
-    mask_size = (width // 8) * height
-    and_mask = (ctypes.c_byte * mask_size)(*([0xFF] * mask_size))
-    xor_mask = (ctypes.c_byte * mask_size)(*([0x00] * mask_size))
-    for ocr_id in _OCR_IDS:
-        try:
-            blank = user32.CreateCursor(
-                None,
-                0,
-                0,
-                width,
-                height,
-                ctypes.byref(and_mask),
-                ctypes.byref(xor_mask),
-            )
-            if blank:
-                user32.SetSystemCursor(blank, ocr_id)
-        except Exception:
-            continue
-
-
 _WM_DESTROY = 0x0002
 _WM_CLOSE = 0x0010
+_WM_SETCURSOR = 0x0020
 _WM_INPUT = 0x00FF
+_WS_POPUP = 0x80000000
+_WS_EX_TOPMOST = 0x00000008
+_WS_EX_TOOLWINDOW = 0x00000080
+_WS_EX_LAYERED = 0x00080000
+_WS_EX_NOACTIVATE = 0x08000000
+_SW_SHOWNOACTIVATE = 4
+_LWA_ALPHA = 2
+_IDC_ARROW = 32512
 
 _RID_INPUT = 0x10000003
 _RIM_TYPEMOUSE = 0
@@ -115,12 +58,6 @@ _HID_USAGE_PAGE_GENERIC = 0x01
 _HID_USAGE_GENERIC_MOUSE = 0x02
 
 _MOUSE_MOVE_ABSOLUTE = 0x01
-
-# HWND_MESSAGE is a magic sentinel, not a real HWND. It must be passed as a
-# plain int so ctypes routes it through HWND (== c_void_p) cleanly - wrapping
-# it in c_void_p drops the sign-extended high bits on some builds and turns
-# the message-only window into a top-level one.
-_HWND_MESSAGE = -3
 
 
 class _RAWINPUTDEVICE(ctypes.Structure):
@@ -336,6 +273,18 @@ def _configure_win32_signatures() -> None:
 
     user32.ClipCursor.argtypes = [ctypes.POINTER(wintypes.RECT)]
     user32.ClipCursor.restype = wintypes.BOOL
+    user32.SetLayeredWindowAttributes.argtypes = [
+        wintypes.HWND,
+        wintypes.DWORD,
+        wintypes.BYTE,
+        wintypes.DWORD,
+    ]
+    user32.SetLayeredWindowAttributes.restype = wintypes.BOOL
+    user32.ShowWindow.argtypes = [wintypes.HWND, ctypes.c_int]
+    user32.SetCursor.argtypes = [wintypes.HANDLE]
+    user32.SetCursor.restype = wintypes.HANDLE
+    user32.LoadCursorW.argtypes = [wintypes.HINSTANCE, ctypes.c_void_p]
+    user32.LoadCursorW.restype = wintypes.HANDLE
 
     kernel32.GetModuleHandleW.argtypes = [wintypes.LPCWSTR]
     kernel32.GetModuleHandleW.restype = wintypes.HMODULE
@@ -348,7 +297,7 @@ _configure_win32_signatures()
 
 
 class _RawMouseCapture:
-    """Owns the HWND_MESSAGE window, raw-input registration, ClipCursor pin
+    """Owns the capture window, raw-input registration, ClipCursor pin
     and the dedicated message-pump thread.
 
     The pump thread creates the window, registers raw input and runs the
@@ -388,7 +337,9 @@ class _RawMouseCapture:
         self._hwnd: int = 0
         self._hinstance = None
         self._ready_evt = threading.Event()
+        self._stop_requested = threading.Event()
         self._startup_error: Optional[BaseException] = None
+        self._pinned = False
         # The WNDPROC callback and WNDCLASS struct must outlive the window
         # class: Windows reads them by pointer and dropping early is a UAF.
         self._wndproc_cb = _WNDPROC(self._wndproc)
@@ -410,14 +361,16 @@ class _RawMouseCapture:
         self._clip_center = center
         self._ready_evt.clear()
         self._startup_error = None
-        self._thread = threading.Thread(
+        thread = threading.Thread(
             target=self._thread_main,
             name="RawMouseCapture",
             daemon=True,
         )
-        self._thread.start()
+        thread.start()
+        self._thread = thread
         if not self._ready_evt.wait(timeout=timeout):
             self._logger.error("Raw input thread did not become ready in time")
+            self.stop()
             return False
         if self._startup_error is not None:
             self._logger.error(
@@ -427,6 +380,8 @@ class _RawMouseCapture:
         return True
 
     def stop(self, timeout: float = 2.0) -> None:
+        self._stop_requested.set()
+        self._release_clip()
         hwnd = self._hwnd
         if hwnd:
             try:
@@ -441,12 +396,6 @@ class _RawMouseCapture:
                     "Raw input thread still alive after join", timeout=timeout
                 )
         self._thread = None
-        # Release from the caller too - if the thread died unexpectedly the
-        # cursor would stay pinned at the centre forever.
-        try:
-            self._user32.ClipCursor(None)
-        except Exception:
-            pass
 
     def _thread_main(self) -> None:
         # Bump the pump thread above normal so WM_INPUT dispatch stays snappy
@@ -460,26 +409,30 @@ class _RawMouseCapture:
             pass
 
         try:
+            if self._stop_requested.is_set():
+                return
             self._setup_window()
             self._register_raw_input()
+            if self._stop_requested.is_set():
+                return
             self._apply_clip(*self._clip_center)
-        except BaseException as e:
-            self._startup_error = e
+            self._user32.ShowWindow(self._hwnd, _SW_SHOWNOACTIVATE)
+            self._user32.SetCursor(None)
             self._ready_evt.set()
-            self._cleanup_window()
-            return
-
-        self._ready_evt.set()
-        try:
+            if self._stop_requested.is_set():
+                return
             self._pump_messages()
         except BaseException as e:
-            self._logger.error("Raw input pump crashed", error=str(e))
+            if not self._ready_evt.is_set():
+                self._startup_error = e
+            else:
+                self._logger.error("Raw input pump crashed", error=str(e))
         finally:
             try:
-                self._user32.ClipCursor(None)
-            except Exception:
-                pass
-            self._cleanup_window()
+                self._release_clip()
+            finally:
+                self._cleanup_window()
+                self._ready_evt.set()
 
     def _setup_window(self) -> None:
         self._hinstance = self._kernel32.GetModuleHandleW(None)
@@ -500,16 +453,19 @@ class _RawMouseCapture:
             raise OSError(f"RegisterClassW failed (err={err})")
         self._wndclass = wc
 
+        # Alpha 1 keeps the capture pixel hit-testable without taking focus.
+        # Windows destroys the window even if the daemon exits abruptly.
+        x, y = self._clip_center
         hwnd = self._user32.CreateWindowExW(
-            0,
+            _WS_EX_TOPMOST | _WS_EX_TOOLWINDOW | _WS_EX_LAYERED | _WS_EX_NOACTIVATE,
             self._class_name,
             "PerpetuaRawInputSink",
-            0,
-            0,
-            0,
-            0,
-            0,
-            _HWND_MESSAGE,
+            _WS_POPUP,
+            x,
+            y,
+            1,
+            1,
+            None,
             None,
             self._hinstance,
             None,
@@ -518,6 +474,8 @@ class _RawMouseCapture:
             err = self._kernel32.GetLastError()
             raise OSError(f"CreateWindowExW failed (err={err})")
         self._hwnd = hwnd
+        if not self._user32.SetLayeredWindowAttributes(hwnd, 0, 1, _LWA_ALPHA):
+            raise OSError("Could not configure the capture window")
 
     def _register_raw_input(self) -> None:
         rid = _RAWINPUTDEVICE()
@@ -537,7 +495,16 @@ class _RawMouseCapture:
         rect = wintypes.RECT(cx, cy, cx + 1, cy + 1)
         if not self._user32.ClipCursor(ctypes.byref(rect)):
             err = self._kernel32.GetLastError()
-            self._logger.warning("ClipCursor failed", err=err)
+            raise OSError(f"ClipCursor failed (err={err})")
+        self._pinned = True
+
+    def _release_clip(self) -> None:
+        if self._pinned:
+            self._pinned = False
+            self._user32.ClipCursor(None)
+            arrow = self._user32.LoadCursorW(None, _IDC_ARROW)
+            if arrow:
+                self._user32.SetCursor(arrow)
 
     def _pump_messages(self) -> None:
         msg = wintypes.MSG()
@@ -574,6 +541,9 @@ class _RawMouseCapture:
             if msg == _WM_INPUT:
                 self._handle_wm_input(lparam)
                 return self._DefWindowProcW(hwnd, msg, wparam, lparam)
+            if msg == _WM_SETCURSOR and self._pinned:
+                self._user32.SetCursor(None)
+                return 1
             if msg == _WM_CLOSE:
                 self._user32.DestroyWindow(hwnd)
                 return 0
@@ -660,12 +630,8 @@ class ServerMouseListener(_base.ServerMouseListener):
         kwargs["filtering"] = True
         super().__init__(*args, **kwargs)
 
-        self._cursor_hidden: bool = False
-        self._capturing: bool = False
-        self._listening_center: tuple[int, int] = (0, 0)
+        self._capture_client: Optional[str] = None
         self._raw_capture: Optional[_RawMouseCapture] = None
-        self._user32 = ctypes.windll.user32
-
         self.event_bus.subscribe(
             event_type=BusEventType.SCREEN_CHANGE_GUARD,
             callback=self._on_screen_change_guard,
@@ -682,142 +648,65 @@ class ServerMouseListener(_base.ServerMouseListener):
     async def _on_screen_change_guard(
         self, data: Optional[ActiveScreenChangedEvent]
     ) -> None:
-        # Going to client: hide+centre first, then dispatch, then start
-        # capture. Returning: stop capture (release ClipCursor) but keep the
-        # cursor blank, let the controller warp it to the exact return point
-        # during the dispatch, and only then reveal it - so it never flashes
-        # at the centre before jumping to the return position.
         if data is None:
             return
 
         if data.active_screen:
-            # Hide + centre synchronously FIRST so the cursor disappears
-            # immediately, not behind the dispatch/sleep/blocking-thread-start
-            # latency below. Delta capture (ClipCursor + WM_INPUT) can start a
-            # few ms later without any visible difference.
-            self._hide_and_center()
+            self._capture_client = data.active_screen
             await self.event_bus.dispatch(
-                event_type=BusEventType.ACTIVE_SCREEN_CHANGED,
-                data=data,
+                event_type=BusEventType.ACTIVE_SCREEN_CHANGED, data=data
             )
-            await asyncio.sleep(0)
-            await self._start_capture()
+            if self._capture_client == data.active_screen:
+                await self._start_capture()
         else:
-            # Release the capture (and ClipCursor) but leave the cursor blank,
-            # let the controller warp it to the exact return position while
-            # still hidden, and only then restore visibility.
-            await self._stop_capture()
+            await self._disable_capture()
             await self.event_bus.dispatch(
-                event_type=BusEventType.ACTIVE_SCREEN_CHANGED,
-                data=data,
+                event_type=BusEventType.ACTIVE_SCREEN_CHANGED, data=data
             )
-            self._restore_cursor()
 
     async def _on_client_disconnected_show_cursor(
         self, data: Optional[ClientDisconnectedEvent]
     ) -> None:
-        if self._cursor_hidden:
+        if data is not None and data.client_uid == self._capture_client:
             await self._disable_capture()
 
-    def _hide_and_center(self) -> None:
-        """Blank the system cursors and warp to the primary-monitor centre.
-
-        Synchronous and idempotent: this is the visible half of taking control
-        and must run with no intervening ``await`` so the cursor disappears at
-        once. ``_start_capture`` does the rest (ClipCursor pin + WM_INPUT).
-        """
-        if self._cursor_hidden:
-            return
-        # Hide before the warp so the blank doesn't track the warp animation.
-        _hide_system_cursors()
-        self._listening_center = self._compute_listening_center()
-        cx, cy = self._listening_center
-        try:
-            # SetSystemCursor doesn't repaint the *displayed* cursor until the
-            # pointer next moves, so a single SetCursorPos to a spot the cursor
-            # already occupies is a no-op that leaves the stale arrow on screen.
-            # Nudge by 1px then settle: the real position delta forces the OS to
-            # redraw the (now blank) cursor immediately. Absolute SetCursorPos is
-            # used (not SendInput) so the cursor lands on the exact pixel and no
-            # synthetic movement can leak to the foreground app.
-            self._user32.SetCursorPos(cx + 1, cy)
-            self._user32.SetCursorPos(cx, cy)
-        except Exception as e:
-            self._logger.error("SetCursorPos centre failed", error=str(e))
-        self._cursor_hidden = True
-
     async def _start_capture(self) -> None:
-        """Start Raw Input delta capture and pin the cursor with ClipCursor.
-
-        Assumes ``_hide_and_center`` already ran. On failure it rolls the visual
-        hide back so the operator isn't stuck with an invisible, uncaptured
-        cursor.
-        """
-        if not self._cursor_hidden:
-            # Hide step never ran or was rolled back - nothing to capture.
+        if self._raw_capture is not None:
             return
-        if self._capturing or self._raw_capture is not None:
-            # Guard fired twice; capture already live.
-            return
-
-        loop = self._loop
-        if loop is None or loop.is_closed():
-            try:
-                loop = asyncio.get_running_loop()
-            except RuntimeError:
-                # Leave the cursor hidden: the return-to-server _disable_capture
-                # still restores it via the _cursor_hidden flag.
-                self._logger.error("No event loop available - capture aborted")
-                return
-
-        self._raw_capture = _RawMouseCapture(
-            loop=loop,
-            on_delta=self._on_raw_delta,
-            logger=self._logger,
+        loop = asyncio.get_running_loop()
+        capture = _RawMouseCapture(
+            loop=loop, on_delta=self._on_raw_delta, logger=self._logger
         )
-        if not self._raw_capture.start(center=self._listening_center):
+        self._raw_capture = capture
+        try:
+            started = await asyncio.to_thread(
+                capture.start, self._compute_listening_center()
+            )
+        except asyncio.CancelledError:
+            if self._raw_capture is capture:
+                await self._disable_capture()
+            raise
+        if not started and self._raw_capture is capture:
             self._raw_capture = None
-            _restore_system_cursors()
-            self._cursor_hidden = False
-            return
-        self._capturing = True
 
-    async def _stop_capture(self) -> None:
-        """Stop Raw Input capture and release the ClipCursor pin.
-
-        Leaves the cursor blank (``_cursor_hidden`` untouched) so the caller can
-        warp it to the return position before revealing it with
-        ``_restore_cursor``.
-        """
-        if not self._capturing and self._raw_capture is None:
-            return
-        self._capturing = False
+    async def _disable_capture(self) -> None:
+        self._capture_client = None
         capture = self._raw_capture
         self._raw_capture = None
         if capture is not None:
-            # stop() does a blocking join on the pump thread (and ClipCursor(None));
-            # run it in the executor so the asyncio loop isn't blocked by it.
-            try:
-                await asyncio.get_running_loop().run_in_executor(None, capture.stop)
-            except Exception as e:
-                self._logger.error("Raw input stop failed", error=str(e))
+            await asyncio.to_thread(capture.stop)
 
-    def _restore_cursor(self) -> None:
-        """Reveal the system cursors again. Idempotent."""
-        if not self._cursor_hidden:
-            return
-        self._cursor_hidden = False
-        _restore_system_cursors()
-
-    async def _disable_capture(self) -> None:
-        # Full teardown for callers without a known return position (e.g. an
-        # unclean client disconnect): stop capture then restore at the current
-        # (centre) position.
-        await self._stop_capture()
-        self._restore_cursor()
+    def stop(self) -> bool:
+        self._capture_client = None
+        capture = self._raw_capture
+        self._raw_capture = None
+        self._listening = False
+        if capture is not None:
+            capture.stop()
+        return super().stop()
 
     def _on_raw_delta(self, dx: int, dy: int) -> None:
-        if not self._cursor_hidden:
+        if self._raw_capture is None or not self._listening:
             # A final delta arrived after _disable_capture cleared the flag.
             return
         # send_nowait skips create_task + an event-loop tick vs. awaiting
@@ -888,6 +777,30 @@ class ClientMouseController(_base.ClientMouseController):
             ctypes.c_int,
         ]
         self._user32.SendInput.restype = wintypes.UINT
+        self._user32.SetCursor.argtypes = [wintypes.HANDLE]
+        self._user32.SetCursor.restype = wintypes.HANDLE
+        self._previous_cursor = None
+
+    def _show_idle_cursor(self):
+        cursor, self._previous_cursor = self._previous_cursor, None
+        if cursor:
+            self._user32.SetCursor(cursor)
+
+    async def _on_client_active(self, data):
+        self._show_idle_cursor()
+        await super()._on_client_active(data)
+
+    async def _on_client_inactive(self, data):
+        was_active = self._is_active
+        await super()._on_client_inactive(data)
+        if was_active and self._running:
+            # A temporary cursor selection. Local mouse input lets the
+            # foreground window choose its own cursor again via WM_SETCURSOR.
+            self._previous_cursor = self._user32.SetCursor(None)
+
+    async def stop(self):
+        self._show_idle_cursor()
+        await super().stop()
 
     def _inject_relative(self, dx: int, dy: int) -> None:
         """Send a relative mouse motion via ``SendInput``.

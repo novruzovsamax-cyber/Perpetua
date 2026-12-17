@@ -26,6 +26,7 @@ Wayland: libei InputCapture portal with snegg Receiver (GNOME >= 45, KDE >= 6.1)
 import os
 import select
 
+from multiprocessing import parent_process
 from multiprocessing.connection import Connection
 from typing import Optional
 
@@ -162,11 +163,17 @@ class _XlibCursorHandler:
 
         x_fd = self._display.fileno()
         cmd_fd = self._command_conn.fileno()
+        parent = parent_process()
+        sources = [x_fd, cmd_fd]
+        if parent is not None:
+            sources.append(parent.sentinel)
 
         while self._running:
             try:
-                readable, _, _ = select.select([x_fd, cmd_fd], [], [], 0.01)
+                readable, _, _ = select.select(sources, [], [], 0.01)
             except (ValueError, OSError):
+                break
+            if parent is not None and parent.sentinel in readable:
                 break
 
             # Process X events
@@ -276,9 +283,7 @@ class _XlibCursorHandler:
             # Hide cursor via XFixes if available
             if self._has_xfixes:
                 try:
-                    from Xlib.ext import xfixes
-
-                    xfixes.hide_cursor(self._display)
+                    self._root.xfixes_hide_cursor()
                 except Exception:
                     pass
 
@@ -313,9 +318,7 @@ class _XlibCursorHandler:
         # Show cursor via XFixes
         if self._has_xfixes:
             try:
-                from Xlib.ext import xfixes
-
-                xfixes.show_cursor(self._display)
+                self._root.xfixes_show_cursor()
             except Exception:
                 pass
 
@@ -363,9 +366,7 @@ class _XlibCursorHandler:
                 self._display.ungrab_pointer(X.CurrentTime)
                 if self._has_xfixes:
                     try:
-                        from Xlib.ext import xfixes
-
-                        xfixes.show_cursor(self._display)
+                        self._root.xfixes_show_cursor()
                     except Exception:
                         pass
                 self._captured = False
@@ -384,9 +385,12 @@ def _run_xlib_process(
     mouse_conn: Connection,
     debug: bool = False,
     log_level: int = Logger.INFO,
+    unused_connections: tuple[Connection, ...] = (),
 ):
     """Process entry point for the Xlib cursor handler."""
     logger = get_logger("_XlibCursorProcess", level=log_level, is_root=True)
+    for connection in unused_connections:
+        connection.close()
     logger.debug("Starting...", pid=os.getpid())
 
     handler = None
@@ -473,4 +477,5 @@ class CursorHandlerWorker(_WorkerBase):
             self.mouse_conn_send,
             self._debug,
             self._logger.level,
+            (self.command_conn_send, self.result_conn_rec, self.mouse_conn_rec),
         )
