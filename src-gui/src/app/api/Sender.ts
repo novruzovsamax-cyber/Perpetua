@@ -61,6 +61,7 @@ function toWirePlacement(p: MonitorPlacement) {
         workspace_y: p.workspace_y,
         width: p.width,
         height: p.height,
+        ...(p.custom_size ? {custom_size: true} : {}),
     };
 }
 
@@ -76,12 +77,12 @@ export function setClientLayout(
 }
 
 /** Persist the placements of several clients at once (client uid -> placements). */
-export function setLayout(layout: Record<string, MonitorPlacement[]>): Promise<void> {
+export function setLayout(layout: Record<string, MonitorPlacement[]>, monitorWorkspace?: import('./Interface').MonitorWorkspace): Promise<void> {
     const wire: Record<string, ReturnType<typeof toWirePlacement>[]> = {};
     for (const [uid, placements] of Object.entries(layout)) {
         wire[uid] = placements.map(toWirePlacement);
     }
-    return invoke(getType(CommandType, CommandType.SetLayout), {layout: wire});
+    return invoke(getType(CommandType, CommandType.SetLayout), {layout: wire, monitorWorkspace});
 }
 
 /** Tell the daemon the admin saw the automatic layout changes of `resolutionId`. */

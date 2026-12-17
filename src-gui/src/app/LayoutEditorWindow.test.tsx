@@ -79,6 +79,21 @@ describe('Layout editor and the layout in force', () => {
         return (call?.[1] as {placements: unknown[]}).placements;
     }
 
+    it('saves detected physical sizes for equal-resolution displays', async () => {
+        await act(async () => { render(<LayoutEditorWindow/>); });
+        initWith({
+            serverMonitors: [{...monitor, physical_size_mm: [600, 340]}],
+            clients: [{...laptop, monitors: [{...monitor, physical_size_mm: [360, 204]}]}],
+            placements: [right],
+        });
+        fireEvent.click(screen.getByText('Monitor size and position'));
+        fireEvent.change(screen.getByLabelText('Monitor'), {target: {value: '0'}});
+        fireEvent.change(screen.getByLabelText('Size source'), {target: {value: 'detected'}});
+        fireEvent.click(screen.getByRole('button', {name: 'Apply geometry'}));
+
+        expect(await savedPlacements()).toEqual([{...right, width: 1152, height: 648, custom_size: true}]);
+    });
+
     it('hides ghosts, counts them, shows them on demand and saves them until forgotten', async () => {
         await act(async () => { render(<LayoutEditorWindow/>); });
         initWith({placements: [right, ghost]});

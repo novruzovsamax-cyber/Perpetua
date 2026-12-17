@@ -303,6 +303,7 @@ export function ServerTab({onStatusChange, state}: ServerTabProps) {
         open: boolean;
         preselectClientUid?: string;
         seed?: EditorPlacement[];
+        workspace?: LayoutEditorSavePayload['monitorWorkspace'];
     }>({open: false});
     // The listeners of the open editor session: one set, or a save would be sent once per open.
     const editorUnlistenRef = useRef<UnlistenFn[] | null>(null);
@@ -310,6 +311,7 @@ export function ServerTab({onStatusChange, state}: ServerTabProps) {
     const buildLayoutEditorPayload = (
         preselectClientUid?: string,
         seed?: EditorPlacement[],
+        workspace?: LayoutEditorSavePayload['monitorWorkspace'],
     ): LayoutEditorInitPayload => {
         const rawServer = serverMonitors.length > 0
             ? serverMonitors
@@ -332,6 +334,8 @@ export function ServerTab({onStatusChange, state}: ServerTabProps) {
             is_primary: !!m.is_primary,
             name: typeof m.name === 'string' ? m.name : '',
             scaling_factor: m.scaling_factor ?? 1,
+            ...(Array.isArray(m.physical_size_mm) ? {physical_size_mm: [...m.physical_size_mm] as [number, number]} : {}),
+            ...(Array.isArray(m.workspace) ? {workspace: [...m.workspace] as [number, number, number, number]} : {}),
         });
 
         const stripBox = (p: any): MonitorPlacement => ({
@@ -341,6 +345,7 @@ export function ServerTab({onStatusChange, state}: ServerTabProps) {
             workspace_y: p.workspace_y ?? 0,
             width: p.width ?? 0,
             height: p.height ?? 0,
+            ...(p.custom_size ? {custom_size: true} : {}),
         });
         const stripPlacement = (p: EditorPlacement): EditorPlacement => ({
             ...stripBox(p),
@@ -357,6 +362,7 @@ export function ServerTab({onStatusChange, state}: ServerTabProps) {
                 monitors: c.monitors ? c.monitors.map(stripMonitor) : [],
             })),
             placements: (seed ?? placementsForEditor(layoutPlacements, status)).map(stripPlacement),
+            ...(workspace ? {monitorWorkspace: workspace} : {}),
             issues: (status.layout_issues ?? []).map((i) => ({...i})),
             preselectClientUid:
                 typeof preselectClientUid === 'string'
@@ -370,7 +376,7 @@ export function ServerTab({onStatusChange, state}: ServerTabProps) {
         if (!editorSession.open) return;
         emit(
             LAYOUT_EDITOR_EVENTS.INIT,
-            buildLayoutEditorPayload(editorSession.preselectClientUid, editorSession.seed),
+            buildLayoutEditorPayload(editorSession.preselectClientUid, editorSession.seed, editorSession.workspace),
         ).catch((err) => {
             console.error('Failed to refresh layout editor payload', err);
         });
@@ -386,7 +392,7 @@ export function ServerTab({onStatusChange, state}: ServerTabProps) {
 
     // One SetLayout for every known client (an empty list clears a stored layout), validated as one picture.
     // The toast waits for the daemon's answer; a rejection reopens the editor with what the admin had.
-    const saveLayout = (next: EditorPlacement[]) => {
+    const saveLayout = (next: EditorPlacement[], monitorWorkspace?: LayoutEditorSavePayload['monitorWorkspace']) => {
         const layout: Record<string, MonitorPlacement[]> = {};
         for (const c of clientsRef.current) {
             if (c.uid) layout[c.uid] = [];
@@ -410,11 +416,11 @@ export function ServerTab({onStatusChange, state}: ServerTabProps) {
         listenCommand(EventType.CommandError, CommandType.SetLayout, (event) => {
             done();
             addNotification('error', 'Layout not saved', event.data?.error || '');
-            openLayoutEditorWindow(undefined, next).catch((err) => {
+            openLayoutEditorWindow(undefined, next, monitorWorkspace).catch((err) => {
                 console.error('Failed to reopen the layout editor', err);
             });
         }).then((unlisten) => listeners.addListener('set-layout-error', unlisten));
-        setLayout(layout).catch((err) => {
+        (monitorWorkspace ? setLayout(layout, monitorWorkspace) : setLayout(layout)).catch((err) => {
             console.error('Error invoking setLayout:', err);
             addNotification('error', 'Layout not saved', String(err));
             listeners.forceRemoveListener('set-layout');
@@ -426,14 +432,14 @@ export function ServerTab({onStatusChange, state}: ServerTabProps) {
     const buildPayloadRef = useRef(() => buildLayoutEditorPayload());
 
     // Opens the layout-editor window (declared statically in tauri.conf.json - avoids create-window perms).
-    const openLayoutEditorWindow = async (preselectClientUid?: string, seed?: EditorPlacement[]) => {
+    const openLayoutEditorWindow = async (preselectClientUid?: string, seed?: EditorPlacement[], workspace?: LayoutEditorSavePayload['monitorWorkspace']) => {
         const editorWindow = await Window.getByLabel('layout-editor');
         if (!editorWindow) {
             addNotification('error', 'Layout editor window not available');
             return;
         }
 
-        const buildPayload = () => buildLayoutEditorPayload(preselectClientUid, seed);
+        const buildPayload = () => buildLayoutEditorPayload(preselectClientUid, seed, workspace);
         buildPayloadRef.current = buildPayload;
 
         const cleanup = () => {
@@ -461,7 +467,7 @@ export function ServerTab({onStatusChange, state}: ServerTabProps) {
             keep(await listen<LayoutEditorSavePayload>(LAYOUT_EDITOR_EVENTS.SAVE, async (event) => {
                 const next = event.payload.placements || [];
                 cleanup();
-                saveLayout(next);
+                saveLayout(next, event.payload.monitorWorkspace);
             }));
             keep(await listen(LAYOUT_EDITOR_EVENTS.CANCEL, () => {
                 cleanup();
@@ -474,7 +480,7 @@ export function ServerTab({onStatusChange, state}: ServerTabProps) {
             // The window is created at boot (visible:false) so its READY emit fires once and is long lost
             // by the time the user opens it - push INIT directly. The READY listener handles re-mount (HMR).
             await emit(LAYOUT_EDITOR_EVENTS.INIT, buildPayload());
-            setEditorSession({open: true, preselectClientUid, seed});
+            setEditorSession({open: true, preselectClientUid, seed, workspace});
             // Opening the editor is seeing the automatic changes: drop the blue dot.
             const status = stateRef.current;
             if (status.layout_alert === 'update' && status.layout_resolution_id) {

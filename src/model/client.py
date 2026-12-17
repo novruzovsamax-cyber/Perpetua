@@ -248,6 +248,8 @@ class ClientObj:
             (m for m in server_monitors if getattr(m, "is_primary", False)),
             server_monitors[0],
         )
+        if isinstance(primary, MonitorInfo):
+            primary = primary.in_workspace()
         pw = primary.max_x - primary.min_x
         ph = primary.max_y - primary.min_y
         if pw <= 0 or ph <= 0:

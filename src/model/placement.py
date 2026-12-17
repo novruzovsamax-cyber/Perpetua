@@ -33,6 +33,7 @@ class Placement(BoxMixin):
     workspace_y: int
     width: int
     height: int
+    custom_size: bool = False
 
     min_x = property(lambda self: self.workspace_x)
     min_y = property(lambda self: self.workspace_y)
@@ -51,6 +52,7 @@ class Placement(BoxMixin):
             "workspace_y": self.workspace_y,
             "width": self.width,
             "height": self.height,
+            **({"custom_size": True} if self.custom_size else {}),
         }
 
     @classmethod
@@ -63,6 +65,7 @@ class Placement(BoxMixin):
                 int(data.get("workspace_y", 0)),
                 int(data["width"]),
                 int(data["height"]),
+                data.get("custom_size") is True,
             )
         except (KeyError, TypeError, ValueError) as e:
             raise ValueError(f"Invalid placement {data!r}: {e}") from None

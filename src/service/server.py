@@ -440,7 +440,11 @@ class Server:
         return (await self.set_layout({uid: placements}, auto_save))[0]
 
     async def set_layout(
-        self, layout: dict[str, list[dict | Placement]], auto_save: bool = True
+        self,
+        layout: dict[str, list[dict | Placement]],
+        auto_save: bool = True,
+        *,
+        monitor_workspace: dict | None = None,
     ) -> list[ClientObj]:
         """Replace the placements of several clients, validated as the final picture.
 
@@ -448,6 +452,7 @@ class Server:
         state, plus the layout in force and the intent of everyone else. All
         are committed with one save and one resolution, or none is.
         """
+        from config.server import parse_monitor_workspace
         from utils.screen import find_violations
 
         clients: list[ClientObj] = []
@@ -465,8 +470,34 @@ class Server:
             server_monitors = self._server_monitors()
             if not server_monitors:
                 raise ValueError("Server monitors unknown: cannot validate the layout")
+            if monitor_workspace is not None:
+                if not isinstance(monitor_workspace, dict):
+                    raise ValueError("Server monitor workspace must be an object")
+                edits = parse_monitor_workspace(
+                    {k: v for k, v in monitor_workspace.items() if v is not None}
+                )
+                monitor_workspace = {
+                    **{
+                        k: v
+                        for k, v in self.config.monitor_workspace.items()
+                        if k not in monitor_workspace
+                    },
+                    **edits,
+                }
+                server_monitors = self._with_monitor_workspace(
+                    server_monitors, monitor_workspace
+                )
+            workspace_monitors = [m.in_workspace() for m in server_monitors]
+            if monitor_workspace is not None and any(
+                a.overlaps(b)
+                for i, a in enumerate(workspace_monitors)
+                for b in workspace_monitors[i + 1 :]
+            ):
+                raise ValueError("Server monitor rectangles overlap")
             split = {
-                c.uid: self._normalize_client_layout(c, layout[c.uid], server_monitors)
+                c.uid: self._normalize_client_layout(
+                    c, layout[c.uid], workspace_monitors
+                )
                 for c in clients
             }
             # Ghosts are no obstacle, as in the resolver.
@@ -476,7 +507,7 @@ class Server:
                 # chain through another client monitor has no way back.
                 violations = find_violations(
                     batch[client.uid],
-                    server_monitors,
+                    workspace_monitors,
                     self._layout_obstacles(client.uid, overrides=batch),
                 )
                 if violations:
@@ -486,6 +517,8 @@ class Server:
                     )
 
             # Commit.
+            if monitor_workspace is not None:
+                self.config.monitor_workspace = monitor_workspace
             for client in clients:
                 active, ghosts = split[client.uid]
                 client.placements = active + ghosts
@@ -496,14 +529,20 @@ class Server:
                     c.get_net_id() or c.uid: len(c.placements) for c in clients
                 },
             )
-            if auto_save and clients:
+            if auto_save and (clients or monitor_workspace is not None):
                 await self.save_config()
 
             # Hot-reload the listener's routing cache so the new placements
             # take effect on the next crossing, without forcing a reconnect.
-            if clients:
+            if clients or monitor_workspace is not None:
                 await self._resolve_and_publish_layout(
                     "save", server_monitors, force_uids=[c.uid for c in clients]
+                )
+            if monitor_workspace is not None:
+                await self._send_notification(
+                    MonitorTopologyChangedEvent(
+                        monitors=[m.to_dict() for m in server_monitors]
+                    )
                 )
         return clients
 
@@ -557,6 +596,8 @@ class Server:
                     int(getattr(m, "max_x", 0)),
                     int(getattr(m, "max_y", 0)),
                     bool(getattr(m, "is_primary", False)),
+                    getattr(m, "physical_size_mm", None) or (),
+                    getattr(m, "workspace", None) or (),
                 )
             )
         sig.sort()
@@ -605,6 +646,9 @@ class Server:
                 await self.event_bus.dispatch(
                     event_type=BusEventType.LOCAL_MONITORS_UPDATED,
                     data=None,
+                )
+                monitors = self._with_monitor_workspace(
+                    monitors, self.config.monitor_workspace
                 )
                 await self._resolve_and_publish_layout("server_monitors", monitors)
                 try:
@@ -1593,7 +1637,7 @@ class Server:
                 )
                 for c in clients
             ]
-            res = resolve_layout(server_monitors, inputs)
+            res = resolve_layout([m.in_workspace() for m in server_monitors], inputs)
             self._layout_resolution = res
 
             # Bindings depend on the server monitors too, not only on the placements.
@@ -1723,6 +1767,19 @@ class Server:
             out += [Obstacle(other.uid, p) for p in dict.fromkeys([*in_force, *mine])]
         return out
 
+    @staticmethod
+    def _with_monitor_workspace(monitors, workspace) -> list:
+        from dataclasses import replace
+
+        if not isinstance(workspace, dict):
+            return monitors
+        return [
+            replace(m, workspace=workspace.get(m.layout_key))
+            if m.workspace is not None or m.layout_key in workspace
+            else m
+            for m in monitors
+        ]
+
     def _server_monitors(self, fresh: bool = False) -> list:
         """Server monitors from the cache, or empty when they cannot be read."""
         from utils.screen import Screen
@@ -1731,7 +1788,9 @@ class Server:
         try:
             if fresh:
                 invalidate_monitors_cache()
-            return Screen.get_monitors_cached()
+            return self._with_monitor_workspace(
+                Screen.get_monitors_cached(), self.config.monitor_workspace
+            )
         except Exception:
             return []
 
@@ -1744,7 +1803,11 @@ class Server:
         """
         from utils.screen import fit_placements
 
-        fitted = fit_placements(client.placements, client.monitors, server_monitors)
+        fitted = fit_placements(
+            client.placements,
+            client.monitors,
+            [m.in_workspace() for m in server_monitors],
+        )
         changed = fitted != client.placements
         if changed:
             client.placements = fitted

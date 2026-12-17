@@ -279,7 +279,12 @@ export interface MonitorInfo {
     is_primary?: boolean;
     name?: string;
     scaling_factor?: number;
+    physical_size_mm?: [number, number];
+    workspace?: WorkspaceBox;
 }
+
+export type WorkspaceBox = [number, number, number, number];
+export type MonitorWorkspace = Record<string, WorkspaceBox | null>;
 
 export type Edge = "left" | "right" | "top" | "bottom";
 
@@ -291,6 +296,7 @@ export interface MonitorPlacement {
     workspace_y: number;
     width: number;
     height: number;
+    custom_size?: boolean;
 }
 
 // Mirrors utils.screen._layout_check (LayoutAlert, IssueKind, IssueState, LayoutResolution.status()).

@@ -158,12 +158,13 @@ pub async fn set_client_layout(
 #[tauri::command]
 pub async fn set_layout(
     layout: serde_json::Value,
+    monitor_workspace: Option<serde_json::Value>,
     s: tauri::State<'_, AtomicAsyncWriter>,
 ) -> Result<(), String> {
     if !layout.is_object() {
         return Err("layout must map client uids to placements".to_string());
     }
-    let payload = serde_json::json!({ "layout": layout });
+    let payload = serde_json::json!({ "layout": layout, "monitor_workspace": monitor_workspace });
     let command = CommandEvent::build(CommandType::SetLayout, &payload.to_string());
     let command = EventParser::serialize(&command).map_err(|e| {
         format!(

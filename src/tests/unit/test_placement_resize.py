@@ -27,13 +27,44 @@ from model.client import ClientObj
 from model.monitor import MonitorInfo
 from model.placement import Placement
 from service.server import Server
-from utils.screen import Screen, compute_edge_bindings, resize_placement
+from utils.screen import Screen, compute_edge_bindings, fit_placements, resize_placement
 
 SERVER = [MonitorInfo(0, 0, 0, 1920, 1080, is_primary=True)]
 
 
 def _placement(x, y, w, h, mid=0):
     return Placement(mid, x, y, w, h)
+
+
+def test_custom_size_survives_resolution_normalization():
+    raw = dict(
+        client_monitor_id=0,
+        workspace_x=1920,
+        workspace_y=200,
+        width=1109,
+        height=624,
+        custom_size=True,
+    )
+    placement = Placement.from_dict(raw)
+    client_monitors = [MonitorInfo(0, -1920, 0, 0, 1080)]
+    (fitted,) = fit_placements([placement], client_monitors, SERVER)
+    assert fitted.to_dict() == raw
+    (binding,) = compute_edge_bindings(fitted, SERVER)
+    assert binding.map_server_to_client_axis(512 / 1080) == pytest.approx(0.5)
+    assert binding.map_client_to_server_axis(0.5) == pytest.approx(512 / 1080)
+
+
+def test_virtual_server_edge_uses_native_bbox_for_return():
+    from dataclasses import replace
+
+    server_monitor = MonitorInfo(5, -1440, -2560, 0, 0, scaling_factor=1.5)
+    server_monitor = replace(server_monitor, workspace=(-720, -1280, 0, 0))
+    client = Placement(0, -440, -1640, 440, 360, custom_size=True)
+    (binding,) = compute_edge_bindings(client, [server_monitor])
+    assert binding.server_edge.value == "top"
+    assert binding.map_server_to_client_axis(500 / 720) == pytest.approx(0.5)
+    assert binding.map_client_to_server_axis(0.5) == pytest.approx(500 / 720)
+    assert binding.to_dict()["server_monitor_min_y"] == -2560
 
 
 class TestResizePlacement:

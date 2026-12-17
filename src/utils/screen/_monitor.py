@@ -212,8 +212,9 @@ def compute_edge_bindings(
     for s in server_monitors:
         if s.width <= 0 or s.height <= 0:
             continue
-        for edge, start, end in shared_edges(placement, s):
-            s0, sl = _along(s, edge)
+        workspace = s.in_workspace() if isinstance(s, MonitorInfo) else s
+        for edge, start, end in shared_edges(placement, workspace):
+            s0, sl = _along(workspace, edge)
             p0, pl = _along(placement, edge)
             out.append(
                 EdgeBinding(
@@ -287,7 +288,13 @@ def fit_placements(
     out: list[Placement] = []
     for p in placements:
         size = sizes.get(p.client_monitor_id)
-        if size and size[0] > 0 and size[1] > 0 and (p.width, p.height) != size:
+        if (
+            not p.custom_size
+            and size
+            and size[0] > 0
+            and size[1] > 0
+            and (p.width, p.height) != size
+        ):
             p = resize_placement(p, size[0], size[1], server_monitors)
         out.append(p)
     return out

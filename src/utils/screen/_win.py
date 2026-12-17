@@ -15,7 +15,13 @@
 #  along with this program.  If not, see <https://www.gnu.org/licenses/>.
 #
 
-from win32api import EnumDisplayMonitors, GetMonitorInfo, GetSystemMetrics
+from win32api import (
+    EnumDisplayDevices,
+    EnumDisplayMonitors,
+    GetMonitorInfo,
+    GetSystemMetrics,
+)
+from winreg import HKEY_LOCAL_MACHINE, OpenKey, QueryValueEx
 
 from . import _base
 from ._monitor import MonitorInfo
@@ -25,6 +31,43 @@ _SM_XVIRTUALSCREEN = 76
 _SM_YVIRTUALSCREEN = 77
 _SM_CXVIRTUALSCREEN = 78
 _SM_CYVIRTUALSCREEN = 79
+
+
+def _edid_size(edid: bytes) -> tuple[int, int] | None:
+    if (
+        len(edid) < 128
+        or edid[:8] != bytes.fromhex("00 ff ff ff ff ff ff 00")
+        or sum(edid[:128]) % 256
+    ):
+        return None
+    # A detailed timing descriptor has millimetre precision. The base
+    # display parameters round the dimensions to centimetres.
+    for offset in range(54, 126, 18):
+        if edid[offset : offset + 2] != b"\x00\x00":
+            low_w, low_h, high = edid[offset + 12 : offset + 15]
+            w, h = low_w + ((high & 0xF0) << 4), low_h + ((high & 0x0F) << 8)
+            if w and h:
+                return w, h
+    w, h = edid[21], edid[22]
+    return (w * 10, h * 10) if w and h else None
+
+
+def _physical_size(device: str, portrait: bool) -> tuple[int, int] | None:
+    try:
+        # EDD_GET_DEVICE_INTERFACE_NAME associates the active adapter with
+        # the exact monitor instance. Do not select an arbitrary EDID by model.
+        interface = EnumDisplayDevices(device, 0, 1).DeviceID
+        bus, model, instance, *_ = interface.split("#")
+        if bus.lower() != r"\\?\display":
+            return None
+        path = rf"SYSTEM\CurrentControlSet\Enum\DISPLAY\{model}\{instance}\Device Parameters"
+        with OpenKey(HKEY_LOCAL_MACHINE, path) as key:
+            size = _edid_size(QueryValueEx(key, "EDID")[0])
+        if size and portrait != (size[0] < size[1]):
+            return size[1], size[0]
+        return size
+    except Exception:
+        return None
 
 
 class Screen(_base.Screen):
@@ -62,6 +105,11 @@ class Screen(_base.Screen):
                         max_y=int(bottom),
                         is_primary=is_primary,
                         name=name,
+                        physical_size_mm=_physical_size(
+                            name, bottom - top > right - left
+                        )
+                        if name
+                        else None,
                     )
                 )
             return monitors or None

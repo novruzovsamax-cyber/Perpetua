@@ -133,6 +133,19 @@ def _run_udev_setup() -> int:
 
 
 def main():
+    if sys.platform == "win32":
+        from ctypes import c_void_p, windll
+
+        # Keep monitor bounds, the mouse hook, and cursor injection in the
+        # same desktop coordinate space, including mixed-DPI displays.
+        try:
+            windll.user32.SetProcessDpiAwarenessContext(c_void_p(-4))
+        except AttributeError:
+            try:
+                windll.shcore.SetProcessDpiAwareness(2)
+            except (AttributeError, OSError):
+                pass
+
     parser = ArgumentParser(description="Perpetua Daemon")
     DaemonArguments(parent=parser)
     args = parser.parse_args()

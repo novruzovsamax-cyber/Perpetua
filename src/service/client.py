@@ -849,6 +849,7 @@ class Client:
                     int(getattr(m, "max_x", 0)),
                     int(getattr(m, "max_y", 0)),
                     bool(getattr(m, "is_primary", False)),
+                    getattr(m, "physical_size_mm", None) or (),
                 )
             )
         sig.sort()

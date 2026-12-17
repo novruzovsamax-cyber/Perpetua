@@ -368,5 +368,6 @@ export function asEdited<T extends MonitorPlacement>(p: T): MonitorPlacement {
         workspace_y: p.workspace_y,
         width: p.width,
         height: p.height,
+        ...(p.custom_size ? {custom_size: true} : {}),
     };
 }

@@ -1620,9 +1620,7 @@ class Daemon:
             # layout editor. Skipped silently when Screen can't
             # enumerate displays.
             try:
-                from utils.screen import Screen
-
-                server_monitors = [m.to_dict() for m in Screen.get_monitors()]
+                server_monitors = [m.to_dict() for m in self._server._server_monitors()]
             except Exception as e:
                 self._logger.debug(
                     f"Could not enumerate server monitors for status: {e}"
@@ -2410,7 +2408,12 @@ class Daemon:
             return
         try:
             layout = {str(uid): list(p or []) for uid, p in raw.items()}
-            updated = await self._server.set_layout(layout)
+            if params.get("monitor_workspace") is None:
+                updated = await self._server.set_layout(layout)
+            else:
+                updated = await self._server.set_layout(
+                    layout, monitor_workspace=params["monitor_workspace"]
+                )
             await self._notification_manager.notify_command_success(
                 command,
                 "Layout saved",

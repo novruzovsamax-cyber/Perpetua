@@ -22,6 +22,25 @@ After a client is approved (or any time you open `Server > Layout`), the server 
 > [!TIP]
 > At least one client monitor must touch a server monitor (sharing an edge). Without that, the cursor has no way to cross over. The editor refuses to save a layout that breaks this rule, and explains why.
 
+### Physical display sizes
+
+Place the client monitors, then open **Monitor size and position** in the Layout Editor.
+Choose a display and apply its detected dimensions, enter the visible width and height in
+millimetres, or enter its diagonal in inches. A diagonal uses the display's current aspect
+ratio and orientation. **Workspace units** lets you set the width and height directly.
+
+Millimetres convert to workspace units using the primary server display's dimensions when
+available, and 96 units per inch otherwise. If the primary display's physical size is
+unknown, size it manually first so the other displays use the same scale. Detection uses
+Windows EDID, Linux RandR on X11, or the compositor's output geometry on Wayland.
+Virtual displays, docks, and some compositors may report no dimensions or imprecise values.
+
+Use the X and Y fields or drag client monitors so the desired edges touch. The shared
+part of the edge maps proportionally into each display's actual desktop coordinates.
+Server monitors still use the local OS for crossings within the server desktop. Place
+clients on portions of an edge that the local OS leaves exposed. **Use OS geometry**
+restores the default size for a monitor. These settings affect Perpetua's workspace only.
+
 ## Hot-plug
 
 Plugging or unplugging a display on either machine is detected automatically, no restart needed. If a monitor disappears, the placements that pointed to it become **orphaned**: the GUI marks them so you can either remove them or drag them somewhere valid. The cursor keeps working for the monitors that are still there.
@@ -63,6 +82,11 @@ A placement is a JSON object with five fields, living inside a client's entry in
 | `workspace_y` | Where the **top edge** of this client monitor sits on the canvas (pixels). |
 | `width` | How wide the placement rectangle is (pixels). Usually the client monitor's actual width. |
 | `height` | How tall the placement rectangle is (pixels). Usually the client monitor's actual height. |
+| `custom_size` | Optional. Set to `true` to keep these workspace dimensions when the OS reports a different display size. When absent, the placement follows the client monitor's reported size. |
+
+Server overrides are stored in the optional `server.monitor_workspace` object, keyed by
+the platform display name when available and by monitor ID otherwise. Each value is
+`[min_x, min_y, max_x, max_y]` in workspace units. Omitted entries use OS geometry.
 
 ### Rules the server enforces
 

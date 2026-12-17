@@ -77,6 +77,16 @@ class Screen(_base.Screen):
 
             d = xdisplay.Display()
             try:
+                sizes = {}
+                try:
+                    for m in d.screen().root.xrandr_get_monitors().monitors:
+                        size = (m.width_in_millimeters, m.height_in_millimeters)
+                        if all(0 < n <= 10000 for n in size):
+                            sizes[(m.x, m.y, m.width_in_pixels, m.height_in_pixels)] = (
+                                size
+                            )
+                except Exception:
+                    pass  # RandR before 1.5, or missing EDID.
                 if d.has_extension("XINERAMA"):
                     info = xinerama.query_screens(d).screens
                     if info:
@@ -91,6 +101,9 @@ class Screen(_base.Screen):
                                     max_y=int(s.y + s.height),
                                     # Xinerama has no primary flag; assume index 0.
                                     is_primary=(idx == 0),
+                                    physical_size_mm=sizes.get(
+                                        (s.x, s.y, s.width, s.height)
+                                    ),
                                 )
                             )
                         return monitors
@@ -103,6 +116,9 @@ class Screen(_base.Screen):
                         max_x=int(screen.width_in_pixels),
                         max_y=int(screen.height_in_pixels),
                         is_primary=True,
+                        physical_size_mm=sizes.get(
+                            (0, 0, screen.width_in_pixels, screen.height_in_pixels)
+                        ),
                     )
                 ]
             finally:
@@ -150,6 +166,9 @@ class Screen(_base.Screen):
                     self.x = 0
                     self.y = 0
                     self.size: tuple[int, int] | None = None
+                    self.physical_size: tuple[int, int] | None = None
+                    self.transform = 0
+                    self.scale = 1
                     self.done = False
 
                 def on_geometry(
@@ -165,6 +184,14 @@ class Screen(_base.Screen):
                 ):
                     self.x = x
                     self.y = y
+                    self.transform = transform
+                    if 0 < physical_width <= 10000 and 0 < physical_height <= 10000:
+                        self.physical_size = (physical_width, physical_height)
+                        if transform & 1:
+                            self.physical_size = self.physical_size[::-1]
+
+                def on_scale(self, factor):
+                    self.scale = max(1, factor)
 
                 def on_mode(self, flags, width, height, refresh):
                     if flags & 1:  # current mode
@@ -188,6 +215,9 @@ class Screen(_base.Screen):
                 if o.size is None:
                     continue
                 w, h = o.size
+                if o.transform & 1:
+                    w, h = h, w
+                w, h = max(1, w // o.scale), max(1, h // o.scale)
                 monitors.append(
                     MonitorInfo(
                         monitor_id=idx,
@@ -196,6 +226,8 @@ class Screen(_base.Screen):
                         max_x=int(o.x + w),
                         max_y=int(o.y + h),
                         is_primary=(idx == 0),
+                        scaling_factor=float(o.scale),
+                        physical_size_mm=o.physical_size,
                     )
                 )
             return monitors or None
@@ -319,8 +351,13 @@ def _merge_regions(
                 is_primary=primary,
                 name=name,
                 scaling_factor=scale,
+                physical_size_mm=output.physical_size_mm
+                if output is not None
+                else None,
             )
         )
     if merged and not any(m.is_primary for m in merged):
-        merged[0] = MonitorInfo(**{**merged[0].to_dict(), "is_primary": True})
+        from dataclasses import replace
+
+        merged[0] = replace(merged[0], is_primary=True)
     return merged

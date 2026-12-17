@@ -27,6 +27,24 @@ from utils.net import BIND_ALL, normalize_bind_host
 _log = get_logger("Config")
 
 
+def parse_monitor_workspace(value: Any) -> dict[str, tuple[int, int, int, int]]:
+    if not isinstance(value, dict):
+        raise ValueError("Server monitor workspace must be an object")
+    workspace = {}
+    for key, bbox in value.items():
+        if (
+            not isinstance(key, str)
+            or not isinstance(bbox, (list, tuple))
+            or len(bbox) != 4
+            or any(type(n) is not int or abs(n) > 1_000_000 for n in bbox)
+            or bbox[0] >= bbox[2]
+            or bbox[1] >= bbox[3]
+        ):
+            raise ValueError(f"Invalid workspace rectangle for monitor {key}")
+        workspace[key] = tuple(bbox)
+    return workspace
+
+
 class ServerConfig(ConfigSection):
     """Server settings, persisted under the ``server`` key."""
 
@@ -60,6 +78,7 @@ class ServerConfig(ConfigSection):
         self.log_level: int = self.DEFAULT_LOG_LEVEL
         self.clients_manager: ClientsManager = ClientsManager()
         self.uid: str | None = None
+        self.monitor_workspace: dict[str, tuple[int, int, int, int]] = {}
 
     # SSL
     def enable_ssl(self) -> None:
@@ -122,6 +141,11 @@ class ServerConfig(ConfigSection):
             "streams_enabled": self.streams_enabled,
             "ssl_enabled": self.ssl_enabled,
             "log_level": self.log_level,
+            **(
+                {"monitor_workspace": self.monitor_workspace}
+                if self.monitor_workspace
+                else {}
+            ),
             "authorized_clients": [
                 client.to_dict() for client in self.clients_manager.get_clients()
             ],
@@ -129,6 +153,13 @@ class ServerConfig(ConfigSection):
 
     def from_dict(self, data: dict[str, Any]) -> None:
         self.uid = data.get("uid", self.uid)
+        try:
+            self.monitor_workspace = parse_monitor_workspace(
+                data.get("monitor_workspace", {})
+            )
+        except ValueError as exc:
+            _log.warning("Ignoring invalid monitor workspace", error=str(exc))
+            self.monitor_workspace = {}
 
         host = data.get("host", self.host)
         # Anything that is not an IPv4 literal falls back to the wildcard: a

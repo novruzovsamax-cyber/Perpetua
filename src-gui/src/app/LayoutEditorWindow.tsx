@@ -25,8 +25,9 @@ import {ChevronDown, Eye, EyeOff, LoaderCircle} from "lucide-react";
 import {LayoutEditor, type LayoutEditorClient} from "./components/LayoutEditor";
 import {Tooltip} from "./components/ui/tooltip";
 import {ALERT_COLOR, alertOfState} from "./components/ui/alert-dot";
-import type {LayoutIssue, MonitorInfo} from "./api/Interface";
-import type {EditorPlacement} from "./commons/layout";
+import type {LayoutIssue, MonitorInfo, MonitorWorkspace, WorkspaceBox} from "./api/Interface";
+import {asEdited, monitorAsRect, placementAsRect, rectsOverlap, type EditorPlacement} from "./commons/layout";
+import {MonitorGeometryEditor, type GeometryTarget} from "./components/MonitorGeometryEditor";
 
 
 // Payload exchanged with the main window. Main emits "init", editor replies "ready", then "save"/"cancel".
@@ -37,11 +38,13 @@ export interface LayoutEditorInitPayload {
     placements: EditorPlacement[];
     issues?: LayoutIssue[];
     preselectClientUid?: string;
+    monitorWorkspace?: MonitorWorkspace;
 }
 
 export interface LayoutEditorSavePayload {
     // Ghosts included: only Forget removes them.
     placements: EditorPlacement[];
+    monitorWorkspace?: MonitorWorkspace;
 }
 
 const LAYOUT_INIT_EVENT = "layout-editor:init";
@@ -57,6 +60,7 @@ const EDITOR_PADDING_Y = 24;
 export default function LayoutEditorWindow() {
     const [initialised, setInitialised] = useState(false);
     const [serverMonitors, setServerMonitors] = useState<MonitorInfo[]>([]);
+    const [monitorWorkspace, setMonitorWorkspace] = useState<MonitorWorkspace>({});
     const [clients, setClients] = useState<LayoutEditorClient[]>([]);
     const [placements, setPlacements] = useState<EditorPlacement[]>([]);
     const [issues, setIssues] = useState<LayoutIssue[]>([]);
@@ -143,6 +147,7 @@ export default function LayoutEditorWindow() {
                     // Later INITs are live refreshes: they replace the placements until the admin edits.
                     if (!initialisedRef.current || !dirtyRef.current) {
                         setPlacements(data.placements || []);
+                        setMonitorWorkspace(data.monitorWorkspace ?? {});
                         initialPlacementsRef.current = data.placements || [];
                         initialisedRef.current = true;
                         setInitialised(true);
@@ -153,7 +158,9 @@ export default function LayoutEditorWindow() {
                         );
                         setPlacements((prev) => prev.map((p) => {
                             const f = fresh.get(`${p.client_uid}:${p.client_monitor_id}`);
-                            return f && (f.width !== p.width || f.height !== p.height) ? f : p;
+                            return f && !p.custom_size && (f.width !== p.width || f.height !== p.height)
+                                ? {...p, width: f.width, height: f.height}
+                                : p;
                         }));
                     }
                 },
@@ -175,7 +182,71 @@ export default function LayoutEditorWindow() {
         const timer = setTimeout(() => setMonitorWaitDelayed(true), 15000);
         return () => clearTimeout(timer);
     }, [initialised, waitingForClientMonitors, preselectClientUid]);
-    const canSave = initialised && valid && !waitingForClientMonitors;
+    const monitorKey = (m: MonitorInfo) => m.name || String(m.monitor_id);
+    const effectiveMonitors = serverMonitors.map((m) => ({
+        ...m, workspace: monitorKey(m) in monitorWorkspace ? monitorWorkspace[monitorKey(m)] ?? undefined : m.workspace,
+    }));
+    const workspaceMonitors = effectiveMonitors.map((m) => {
+        if (!m.workspace) return m;
+        const [min_x, min_y, max_x, max_y] = m.workspace;
+        return {...m, min_x, min_y, max_x, max_y};
+    });
+    const serverOverlap = Object.keys(monitorWorkspace).length > 0 && workspaceMonitors.some((m, i) =>
+        workspaceMonitors.slice(i + 1).some((n) => rectsOverlap(monitorAsRect(m), monitorAsRect(n))));
+    const targets = effectiveMonitors.map((m, i): GeometryTarget => ({
+        key: `server:${monitorKey(m)}`,
+        label: `Server monitor ${m.monitor_id}`,
+        monitor: m,
+        rect: monitorAsRect(workspaceMonitors[i]),
+    }));
+    placements.forEach((p, index) => {
+        if (p.state === "inactive") return;
+        const client = clients.find((c) => c.uid === p.client_uid);
+        const monitor = client?.monitors?.find((m) => m.monitor_id === p.client_monitor_id);
+        if (monitor) targets.push({
+            key: String(index),
+            label: `${client?.name} monitor ${p.client_monitor_id}`,
+            monitor,
+            rect: placementAsRect(p),
+        });
+    });
+    const canSave = initialised && valid && !serverOverlap && !waitingForClientMonitors;
+
+    function editGeometry(target: GeometryTarget, box: WorkspaceBox | null) {
+        if (target.key.startsWith("server:")) {
+            dirtyRef.current = true;
+            setMonitorWorkspace((prev) => ({...prev, [monitorKey(target.monitor)]: box}));
+            return;
+        }
+        const index = Number(target.key);
+        const placement = placements[index];
+        const [x0, y0, x1, y1] = box ?? [
+            target.rect.x,
+            target.rect.y,
+            target.rect.x + target.monitor.max_x - target.monitor.min_x,
+            target.rect.y + target.monitor.max_y - target.monitor.min_y,
+        ];
+        let x = x0;
+        let y = y0;
+        const oldRight = target.rect.x + target.rect.width;
+        const oldBottom = target.rect.y + target.rect.height;
+        for (const m of workspaceMonitors) {
+            if (x0 === target.rect.x && oldRight === m.min_x &&
+                target.rect.y < m.max_y && oldBottom > m.min_y) x = m.min_x - (x1 - x0);
+            if (y0 === target.rect.y && oldBottom === m.min_y &&
+                target.rect.x < m.max_x && oldRight > m.min_x) y = m.min_y - (y1 - y0);
+        }
+        const next = placements.slice();
+        next[index] = {
+            ...asEdited(placement),
+            workspace_x: x,
+            workspace_y: y,
+            width: x1 - x0,
+            height: y1 - y0,
+            custom_size: box !== null,
+        };
+        editPlacements(next);
+    }
     // Ghosts are counted, not listed: they raise no alert.
     const alerting = issues.filter((i) => alertOfState(i.state) !== null);
     const inactiveCount = placements.filter((p) => p.state === "inactive").length;
@@ -186,7 +257,10 @@ export default function LayoutEditorWindow() {
 
     async function handleSave() {
         if (!canSave) return;
-        const payload: LayoutEditorSavePayload = {placements};
+        const payload: LayoutEditorSavePayload = {
+            placements,
+            ...(Object.keys(monitorWorkspace).length ? {monitorWorkspace} : {}),
+        };
         await emit(LAYOUT_SAVE_EVENT, payload);
         await closeEditor(false);
     }
@@ -333,6 +407,13 @@ export default function LayoutEditorWindow() {
                 </section>
             )}
 
+            {initialised && <MonitorGeometryEditor
+                targets={targets}
+                reference={effectiveMonitors.find((m) => m.is_primary) ?? effectiveMonitors[0]}
+                onApply={editGeometry}
+            />}
+            {serverOverlap && <p role="alert" className="text-sm">Server monitor rectangles overlap.</p>}
+
             <div
                 ref={editorAreaRef}
                 className="flex-1 flex overflow-hidden rounded-xl shadow-sm"
@@ -350,7 +431,7 @@ export default function LayoutEditorWindow() {
                     </div>
                 ) : (
                     <LayoutEditor
-                        serverMonitors={serverMonitors}
+                        serverMonitors={workspaceMonitors}
                         clients={clients}
                         placements={placements}
                         showInactive={showInactive}

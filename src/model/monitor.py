@@ -15,7 +15,7 @@
 #  along with this program.  If not, see <https://www.gnu.org/licenses/>.
 #
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 from model.geometry import BoxMixin
 
@@ -36,6 +36,18 @@ class MonitorInfo(BoxMixin):
     is_primary: bool = False
     name: str = ""
     scaling_factor: float = 1.0
+    physical_size_mm: tuple[int, int] | None = None
+    workspace: tuple[int, int, int, int] | None = None
+
+    @property
+    def layout_key(self) -> str:
+        return self.name or str(self.monitor_id)
+
+    def in_workspace(self) -> "MonitorInfo":
+        if self.workspace is None:
+            return self
+        x0, y0, x1, y1 = self.workspace
+        return replace(self, min_x=x0, min_y=y0, max_x=x1, max_y=y1, workspace=None)
 
     @property
     def width(self) -> int:
@@ -62,10 +74,22 @@ class MonitorInfo(BoxMixin):
             "is_primary": self.is_primary,
             "name": self.name,
             "scaling_factor": self.scaling_factor,
+            **(
+                {"physical_size_mm": list(self.physical_size_mm)}
+                if self.physical_size_mm
+                else {}
+            ),
+            **({"workspace": list(self.workspace)} if self.workspace else {}),
         }
 
     @classmethod
     def from_dict(cls, data: dict) -> "MonitorInfo":
+        size = data.get("physical_size_mm")
+        physical_size = None
+        if isinstance(size, (list, tuple)) and len(size) == 2:
+            w, h = size
+            if type(w) is int and type(h) is int and 0 < w <= 10000 and 0 < h <= 10000:
+                physical_size = (w, h)
         return cls(
             monitor_id=int(data["monitor_id"]),
             min_x=int(data["min_x"]),
@@ -75,4 +99,5 @@ class MonitorInfo(BoxMixin):
             is_primary=bool(data.get("is_primary", False)),
             name=str(data.get("name", "")),
             scaling_factor=float(data.get("scaling_factor", 1.0)),
+            physical_size_mm=physical_size,
         )
