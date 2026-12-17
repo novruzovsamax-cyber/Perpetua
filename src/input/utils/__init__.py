@@ -32,6 +32,9 @@ class ButtonMapping(enum.Enum):
     right = 3
 
 
+DRAG_BUTTONS = frozenset((ButtonMapping.left.value, ButtonMapping.right.value))
+
+
 #: The edges a point sits on: ``(LEFT | RIGHT | None, TOP | BOTTOM | None)``.
 EdgePair = tuple[Optional[Edge], Optional[Edge]]
 

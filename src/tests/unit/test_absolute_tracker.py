@@ -30,6 +30,7 @@ from input.mouse._routing import (
     Return,
     exit_edge,
 )
+from input.utils import ButtonMapping
 from model.geometry import Edge
 from model.monitor import MonitorInfo
 from model.placement import Placement
@@ -87,6 +88,15 @@ class TestMotion:
 
 
 class TestReturn:
+    def test_drag_does_not_return_or_charge_the_entry_gate(self, right_of_server):
+        tracker = right_of_server
+        tracker.activate(0, 0.0, 0.5, "left")
+        tracker.button(ButtonMapping.left.value, True)
+        assert tracker.move(-100, 0) == Position(0, 400)
+        tracker.button(ButtonMapping.left.value, False)
+        assert tracker.move(-5, 0) == Position(0, 400)
+        assert isinstance(tracker.move(-20, 0), Return)
+
     def test_the_entry_edge_needs_a_deliberate_push(self, right_of_server):
         right_of_server.activate(0, 0.0, 0.5, "left")
         # A first nudge past the entry edge is absorbed, not a return.

@@ -44,7 +44,7 @@ from network.stream.handler import StreamHandler
 
 from utils.logging import Logger, RateLimit, get_logger
 from utils.screen import MonitorLayout, Screen
-from input.utils import EdgeDetector, ButtonMapping
+from input.utils import DRAG_BUTTONS, EdgeDetector, ButtonMapping
 from model.geometry import Edge
 
 from .backend import MouseListener, MouseController, Button, BACKEND
@@ -544,6 +544,9 @@ class ServerMouseListener(object):
         active_screen = data.active_screen
         if self._tracked_client is not None and active_screen != self._tracked_client:
             self._stop_tracking()
+        if active_screen != self._active_client_uid:
+            self._button_pressed.clear()
+            self._is_dragging = False
 
         if active_screen is not None:
             with self._server_state_lock:
@@ -937,7 +940,7 @@ class ServerMouseListener(object):
             client is None
             or client.uid not in self._no_feedback_clients
             or not isinstance(data, MouseEvent)
-            or data.action != MouseEvent.MOVE_ACTION
+            or data.action not in (MouseEvent.MOVE_ACTION, MouseEvent.CLICK_ACTION)
         ):
             return data
         if self._tracked_client != client.uid:
@@ -945,7 +948,10 @@ class ServerMouseListener(object):
             # cycle) start at the centre of the client's first monitor.
             self._start_tracking(client.uid, None, -1, -1, None)
             if self._tracked_client is None:
-                return None  # no monitor known yet: nowhere to put it
+                return data if data.action == MouseEvent.CLICK_ACTION else None
+        if data.action == MouseEvent.CLICK_ACTION:
+            self._pointer_tracker.button(data.button, data.is_pressed)
+            return data
         result = self._pointer_tracker.move(data.dx, data.dy)
         if isinstance(result, Position):
             return MouseEvent(x=result.x, y=result.y, action=MouseEvent.ABSOLUTE_ACTION)
@@ -1445,7 +1451,7 @@ class ClientMouseController(object):
         self._movement_history = deque(maxlen=self.MOVEMENT_HISTORY_LEN)
 
         self._controller = MouseController()
-        self._pressed = False
+        self._buttons_down: set[ButtonMapping] = set()
         self._previous_button: int | None = None
         self._last_press_time: float = -99
         self._click_count: int = 0
@@ -1589,6 +1595,7 @@ class ClientMouseController(object):
             await asyncio.sleep(0)
 
     async def stop(self):
+        self._release_buttons()
         if self._running:
             self._running = False
 
@@ -1724,6 +1731,9 @@ class ClientMouseController(object):
         self._movement_history.clear()
         self._cross_screen_event.clear()
         self._is_active = False
+        self._release_buttons()
+        while not self._queue.empty():
+            self._queue.get_nowait()
         self._active_monitor_id = None
         self._active_target_bbox = self._screen_bbox
         self._last_known_monitor_id = None
@@ -2378,20 +2388,20 @@ class ClientMouseController(object):
         recognises double/triple clicks.
         """
         try:
-            name = ButtonMapping(button).name
-            btn = Button[name]
+            mapped = ButtonMapping(button)
+            btn = Button[mapped.name]
         except (ValueError, KeyError):
             return
 
         if is_pressed:
             # Release first if already pressed (duplicated/reordered
             # press) so we don't get stuck.
-            if self._pressed:
+            if mapped in self._buttons_down:
                 try:
                     self._controller.release(btn)
                 except Exception as e:
                     self._logger.error("failed to release stuck button", error=str(e))
-                self._pressed = False
+                self._buttons_down.discard(mapped)
 
             current_time = time()
             if (
@@ -2407,25 +2417,33 @@ class ClientMouseController(object):
 
             try:
                 self._controller.press(btn)
-                self._pressed = True
+                self._buttons_down.add(mapped)
             except Exception as e:
                 self._logger.error("failed to press button", error=str(e))
 
             self._last_press_time = current_time
             self._previous_button = button
         else:
-            if self._pressed:
+            if mapped in self._buttons_down:
                 self._apply_click_count(self._click_count)
                 try:
                     self._controller.release(btn)
                 except Exception as e:
                     self._logger.error("failed to release button", error=str(e))
-                self._pressed = False
+                self._buttons_down.discard(mapped)
 
-        self._is_dragging = is_pressed and ButtonMapping(button).value in [
-            ButtonMapping.left.value,
-            ButtonMapping.right.value,
-        ]
+        self._is_dragging = any(btn.value in DRAG_BUTTONS for btn in self._buttons_down)
+
+    @property
+    def _pressed(self) -> bool:
+        return bool(self._buttons_down)
+
+    def _release_buttons(self) -> None:
+        for button in tuple(self._buttons_down):
+            self._click(button.value, False)
+        self._click_count = 0
+        self._last_press_time = -99
+        self._previous_button = None
 
     def _apply_click_count(self, count: int):
         """Hint pynput's macOS controller about the desired click_count.

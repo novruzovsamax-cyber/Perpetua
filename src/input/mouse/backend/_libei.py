@@ -254,6 +254,7 @@ class _EiConnection:
         # The compositor offers relative and absolute pointers as separate
         # devices; warps go to the absolute one, in its regions' space.
         self._abs_device = None
+        self._button_device = None
         self.regions: list[tuple[int, int, int, int, float]] = []
         self._sender: Sender | None = None
         self._portal = None
@@ -281,6 +282,22 @@ class _EiConnection:
             if self._error is not None:
                 raise self._error
             return self._abs_device
+
+    @property
+    def button_device(self):
+        with _conn_lock:
+            if self._error is not None:
+                raise self._error
+            return self._button_device
+
+    def _active_devices(self):
+        return tuple(
+            {
+                id(device): device
+                for device in (self._device, self._abs_device, self._button_device)
+                if device is not None
+            }.values()
+        )
 
     @property
     def paused(self) -> bool:
@@ -315,8 +332,9 @@ class _EiConnection:
             thread.join(timeout=self._DISPATCH_JOIN_TIMEOUT)
         self._dispatch_thread = None
 
-        device, self._device = self._device, None
-        if device is not None:
+        devices = self._active_devices()
+        self._device = self._abs_device = self._button_device = None
+        for device in devices:
             try:
                 device.stop_emulating()
             except Exception:
@@ -364,7 +382,7 @@ class _EiConnection:
         # absolute pointer; stop once both are resumed, or once the device
         # list has been quiet for a while (a compositor may offer only one).
         seat_bound = False
-        rel = absolute = None
+        rel = absolute = buttons = None
         resumed: set[int] = set()
         quiet = 0
         for _ in range(100):
@@ -380,22 +398,29 @@ class _EiConnection:
                 elif etype == EventType.DEVICE_ADDED:
                     dev = event.device
                     caps = dev.capabilities
+                    accepted = False
                     if absolute is None and DeviceCapability.POINTER_ABSOLUTE in caps:
                         absolute = dev
                         self.regions = _device_regions(dev)
-                    elif rel is None and DeviceCapability.POINTER in caps:
+                        accepted = True
+                    if rel is None and DeviceCapability.POINTER in caps:
                         rel = dev
-                    else:
-                        continue
-                    dev.start_emulating(0)
+                        accepted = True
+                    if buttons is None and DeviceCapability.BUTTON in caps:
+                        buttons = dev
+                        accepted = True
+                    if accepted:
+                        dev.start_emulating(0)
                 elif etype == EventType.DEVICE_RESUMED:
                     resumed.add(id(event.device))
-            wanted = [d for d in (rel, absolute) if d is not None]
+            wanted = [d for d in (rel, absolute, buttons) if d is not None]
             done = [d for d in wanted if id(d) in resumed]
-            if wanted and len(done) == len(wanted):
+            if (rel is not None or absolute is not None) and len(done) == len(wanted):
                 quiet = 0 if got else quiet + 1
-                if (rel is not None and absolute is not None) or quiet >= 5:
-                    self._adopt(rel, absolute)
+                if (
+                    rel is not None and absolute is not None and buttons is not None
+                ) or quiet >= 5:
+                    self._adopt(rel, absolute, buttons)
                     return
 
         raise RuntimeError("libei: no device received after seat bind")
@@ -446,13 +471,18 @@ class _EiConnection:
         )
         return eis_fd
 
-    def _adopt(self, rel, absolute) -> None:
+    def _adopt(self, rel, absolute, buttons) -> None:
         primary = rel if rel is not None else absolute
         caps = primary.capabilities
         self._has_pointer = DeviceCapability.POINTER in caps
         self._has_pointer_abs = DeviceCapability.POINTER_ABSOLUTE in caps
         self._abs_device = absolute
+        self._button_device = buttons
         self._device = primary
+        if buttons is None:
+            get_logger("_EiConnection").warning(
+                "Compositor supplied no mouse button device"
+            )
         self._start_dispatch()
 
     def _start_dispatch(self):
@@ -490,9 +520,8 @@ class _EiConnection:
 
                     elif etype == EventType.DEVICE_RESUMED:
                         self._paused.clear()
-                        for dev in (self._device, self._abs_device):
-                            if dev is not None:
-                                dev.start_emulating(0)
+                        for dev in self._active_devices():
+                            dev.start_emulating(0)
 
                     elif etype == EventType.DEVICE_REMOVED:
                         # Null the device and set the error atomically so the
@@ -502,6 +531,7 @@ class _EiConnection:
                         with _conn_lock:
                             self._device = None
                             self._abs_device = None
+                            self._button_device = None
                             self._error = RuntimeError(
                                 "libei: device removed by compositor"
                             )
@@ -889,14 +919,16 @@ class MouseController:
     def press(self, button: Button):
         code = ButtonToEcodeMap.get(button.name)
         conn = self._live() if code is not None else None
-        if conn is not None:
-            conn.device.button_button(code, True).frame(_now_us())
+        device = conn.button_device if conn is not None else None
+        if device is not None:
+            device.button_button(code, True).frame(_now_us())
 
     def release(self, button: Button):
         code = ButtonToEcodeMap.get(button.name)
         conn = self._live() if code is not None else None
-        if conn is not None:
-            conn.device.button_button(code, False).frame(_now_us())
+        device = conn.button_device if conn is not None else None
+        if device is not None:
+            device.button_button(code, False).frame(_now_us())
 
     def click(self, button: Button, count: int = 1):
         for _ in range(count):

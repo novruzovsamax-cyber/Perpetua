@@ -2066,13 +2066,40 @@ class TestClientMouseController:
                 mock_stream_handler,
                 mock_stream_handler,
             )
-            controller._pressed = True
+            controller._buttons_down.add(ButtonMapping.left)
 
             controller._click(ButtonMapping.left.value, False)
 
             mock_mouse_controller.release.assert_called_once()
             assert controller._pressed is False
             assert controller._is_dragging is False
+
+    @pytest.mark.anyio
+    async def test_return_releases_all_client_buttons(
+        self,
+        event_bus,
+        mock_stream_handler,
+        mock_mouse_controller,
+    ):
+        with patch(
+            "input.mouse._base.MouseController", return_value=mock_mouse_controller
+        ):
+            controller = ClientMouseController(
+                event_bus,
+                mock_stream_handler,
+                mock_stream_handler,
+            )
+        controller._click(ButtonMapping.left.value, True)
+        controller._click(ButtonMapping.right.value, True)
+        mock_mouse_controller.release.assert_not_called()
+        await controller._on_client_inactive(None)
+        assert {
+            call.args[0].name for call in mock_mouse_controller.release.call_args_list
+        } == {
+            "left",
+            "right",
+        }
+        assert not controller._pressed
 
     @pytest.mark.anyio
     async def test_rapid_clicks_all_forwarded(
@@ -2903,7 +2930,7 @@ class TestDarwinClientMouseController:
         from input.mouse import _darwin
 
         c = self._make_client(event_bus, mock_stream_handler, mock_mouse_controller)
-        c._pressed = True
+        c._buttons_down.add(ButtonMapping.left)
         c._is_dragging = True
         c._previous_button = button
         ctx, injector = self._patch_hid(ok=True)
@@ -2925,7 +2952,7 @@ class TestDarwinClientMouseController:
         from input.mouse import _darwin
 
         c = self._make_client(event_bus, mock_stream_handler, mock_mouse_controller)
-        c._pressed = True
+        c._buttons_down.add(ButtonMapping.left)
         c._is_dragging = True
         c._previous_button = ButtonMapping.right.value
         ctx, _ = self._patch_hid(ok=False)

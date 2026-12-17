@@ -25,6 +25,7 @@ as absolute coordinates.
 from dataclasses import dataclass
 from typing import Optional, Protocol, Sequence
 
+from input.utils import DRAG_BUTTONS
 from model.geometry import Bounds, Edge
 
 #: Distance from the server edge where a returning cursor lands, in px.
@@ -284,6 +285,7 @@ class AbsolutePointerTracker:
         self._x = 0.0
         self._y = 0.0
         self._edge_gate = EdgeGate()
+        self._drag_buttons: set[int] = set()
 
     @property
     def active(self) -> bool:
@@ -332,6 +334,7 @@ class AbsolutePointerTracker:
         lands at its centre. ``None`` when the client has no usable monitor.
         """
         monitor = self._monitors.get(monitor_id) if monitor_id is not None else None
+        self._drag_buttons.clear()
         if monitor is None and self._monitors:
             monitor = next(iter(self._monitors.values()))
         if monitor is None:
@@ -351,6 +354,15 @@ class AbsolutePointerTracker:
     def deactivate(self) -> None:
         self._monitor = None
         self._edge_gate.enter(None)
+        self._drag_buttons.clear()
+
+    def button(self, button: int | None, pressed: bool) -> None:
+        if button not in DRAG_BUTTONS:
+            return
+        if pressed:
+            self._drag_buttons.add(button)
+        else:
+            self._drag_buttons.discard(button)
 
     def move(self, dx: float, dy: float):
         """Apply a relative move: a ``Position``, a ``Return``, or None if idle."""
@@ -359,12 +371,15 @@ class AbsolutePointerTracker:
             return None
         x, y = self._x + dx, self._y + dy
         edge = exit_edge(monitor, x, y)
-        self._update_push(edge, dx, dy)
+        if self._drag_buttons:
+            self._edge_gate.reset()
+        else:
+            self._update_push(edge, dx, dy)
         if edge is None:
             self._x, self._y = x, y
             return self.position
 
-        if self._edge_gate.allows(edge):
+        if not self._drag_buttons and self._edge_gate.allows(edge):
             target = lookup_return_to_server(
                 self._bindings, self._server_bbox, monitor, edge, x, y
             )

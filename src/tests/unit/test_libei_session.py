@@ -1713,6 +1713,42 @@ class TestDeviceAcquisition:
 
     _conn = TestConsentWait._conn
 
+    def test_click_uses_a_device_that_advertises_buttons(self, libei, monkeypatch):
+        events, caps = libei.EventType, libei.DeviceCapability
+        rel = self._device(libei, caps.POINTER)
+        absolute = self._device(libei, caps.POINTER_ABSOLUTE)
+        button = self._device(libei, caps.BUTTON)
+        libei.libei.device_get_region.side_effect = lambda c, i: None
+        conn = self._connect_with(
+            libei,
+            monkeypatch,
+            [
+                [self._event(events.SEAT_ADDED, seat=MagicMock())],
+                [
+                    self._event(events.DEVICE_ADDED, device=rel),
+                    self._event(events.DEVICE_ADDED, device=absolute),
+                ],
+                [
+                    self._event(events.DEVICE_RESUMED, device=rel),
+                    self._event(events.DEVICE_RESUMED, device=absolute),
+                ],
+                [self._event(events.DEVICE_ADDED, device=button)],
+                [self._event(events.DEVICE_RESUMED, device=button)],
+            ],
+        )
+        controller = object.__new__(libei.MouseController)
+        controller._link = MagicMock(connection=MagicMock(return_value=conn))
+        left = MagicMock(name="left")
+        left.name = "left"
+        controller.press(left)
+        controller.release(left)
+        assert [call.args for call in button.button_button.call_args_list] == [
+            (272, True),
+            (272, False),
+        ]
+        rel.button_button.assert_not_called()
+        absolute.button_button.assert_not_called()
+
     @staticmethod
     def _device(libei, *caps):
         dev = MagicMock()
