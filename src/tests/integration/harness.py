@@ -536,6 +536,7 @@ class Harness:
         class _StubConfig:
             def __init__(self, manager):
                 self.clients_manager = manager
+                self.monitor_workspace = {}
 
             def get_client(self, uid=None, **_kw):
                 return self.clients_manager.get_client(uid=uid)

@@ -663,6 +663,7 @@ class TestClientRemoteDesktopLink:
         controller = object.__new__(_linux.ClientMouseController)
         controller._rd_link = link
         controller._loop = None
+        controller._visibility = None
         controller.event_bus = AsyncMock()
         return controller
 
